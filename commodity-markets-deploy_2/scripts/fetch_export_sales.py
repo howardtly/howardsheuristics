@@ -12,7 +12,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from urllib.request import urlopen, Request
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 
 API_KEY = os.environ.get("FAS_ESR_API_KEY", "")
 OUTPUT_DIR = "commodity-markets-deploy_2/data"
@@ -31,13 +31,65 @@ TOTAL_HISTORY = 11  # current + 10 prior
 COUNTRY_HISTORY = 11  # store per-country data for all fetched MYs
 
 
+# Retry policy for transient FAS server errors (5xx / 429 / network).
+# Other 4xx (bad key, bad path) fail immediately since retrying won't help.
+RETRY_DELAYS = [10, 30, 60]   # seconds between attempts (4 attempts total)
+BREAKER_LIMIT = 3             # consecutive failed calls before giving up on the API
+
+
+class ApiDown(Exception):
+    """Raised once the circuit breaker trips, so a full outage doesn't burn
+    ~55 calls x 100s of retries before the job ends."""
+
+
+_consecutive_failures = 0
+
+
+def _is_retryable(e):
+    if isinstance(e, HTTPError):
+        return e.code >= 500 or e.code == 429
+    return isinstance(e, (URLError, TimeoutError, ConnectionError))
+
+
 def api_get(url):
-    req = Request(url)
-    req.add_header("x-api-key", API_KEY)
-    req.add_header("User-Agent", "HowardsHeuristics/1.0")
-    req.add_header("Accept", "application/json")
-    resp = urlopen(req, timeout=60)
-    return json.loads(resp.read().decode("utf-8"))
+    global _consecutive_failures
+    if _consecutive_failures >= BREAKER_LIMIT:
+        raise ApiDown(f"skipped after {BREAKER_LIMIT} consecutive failures")
+    last = None
+    for attempt in range(len(RETRY_DELAYS) + 1):
+        try:
+            req = Request(url)
+            req.add_header("x-api-key", API_KEY)
+            req.add_header("User-Agent", "HowardsHeuristics/1.0")
+            req.add_header("Accept", "application/json")
+            resp = urlopen(req, timeout=60)
+            data = json.loads(resp.read().decode("utf-8"))
+            _consecutive_failures = 0
+            return data
+        except Exception as e:
+            last = e
+            if not _is_retryable(e) or attempt == len(RETRY_DELAYS):
+                break
+            wait = RETRY_DELAYS[attempt]
+            label = f"HTTP {e.code}" if isinstance(e, HTTPError) else type(e).__name__
+            print(f"\n      {label} on {url.replace(BASE, '')} - retry {attempt + 1}/{len(RETRY_DELAYS)} in {wait}s",
+                  flush=True)
+            time.sleep(wait)
+    _consecutive_failures += 1
+    raise last
+
+
+def warn(msg):
+    """Print a GitHub Actions warning annotation (shows on the run summary page)."""
+    print(f"::warning::{msg}", flush=True)
+
+
+def load_previous(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except Exception:
+        return {}
 
 
 def fallback_my(my_start):
@@ -48,8 +100,13 @@ def fallback_my(my_start):
 
 
 def get_current_mys():
-    """Get current marketing year for each commodity from datareleasedates."""
-    data = api_get(f"{BASE}/api/esr/datareleasedates")
+    """Get current marketing year for each commodity from datareleasedates.
+    On failure returns {} so each commodity falls back to fallback_my()."""
+    try:
+        data = api_get(f"{BASE}/api/esr/datareleasedates")
+    except Exception as e:
+        warn(f"datareleasedates failed ({e}); deriving marketing years from today's date")
+        return {}
     my_map = {}
     for item in data:
         code = item["commodityCode"]
@@ -63,6 +120,7 @@ def fetch_commodity(name, code, current_my):
     print(f"\n  {name} (code={code}, currentMY={current_my})")
     totals = []  # [{d, my, we, ae, ns, os, tc, nns, nos}, ...]
     by_country = {}  # {countryCode: [{d, my, ...}, ...]}
+    failed_mys = []  # MYs that errored (empty responses are NOT failures)
 
     for offset in range(TOTAL_HISTORY):
         my = current_my - offset
@@ -115,14 +173,16 @@ def fetch_commodity(name, code, current_my):
 
         except HTTPError as e:
             print(f"HTTP {e.code}")
+            failed_mys.append(my)
         except Exception as e:
             print(f"ERR: {e}")
+            failed_mys.append(my)
         time.sleep(0.3)
 
     # Sort totals by date
     totals.sort(key=lambda x: x["d"])
     print(f"    Total: {len(totals)} weekly points, {len(by_country)} countries")
-    return totals, by_country
+    return totals, by_country, failed_mys
 
 
 def main():
@@ -139,13 +199,19 @@ def main():
     print("=" * 60)
 
     # Get current MYs
+    previous = load_previous(output_file)
+
     print("  Fetching current marketing years...")
     my_map = get_current_mys()
 
-    # Get country list
+    # Get country list (fall back to the list already on disk)
     print("  Fetching country list...")
-    countries_raw = api_get(f"{BASE}/api/esr/countries")
-    countries = [{"c": c["countryCode"], "n": c["countryDescription"].strip()} for c in countries_raw]
+    try:
+        countries_raw = api_get(f"{BASE}/api/esr/countries")
+        countries = [{"c": c["countryCode"], "n": c["countryDescription"].strip()} for c in countries_raw]
+    except Exception as e:
+        countries = previous.get("countries") or []
+        warn(f"countries endpoint failed ({e}); reusing {len(countries)} countries from existing file")
     print(f"    {len(countries)} countries")
 
     result = {
@@ -153,11 +219,28 @@ def main():
         "countries": countries,
     }
 
+    # A commodity whose fetch hit any errors keeps its previous data intact,
+    # so a flaky API can never overwrite good history with holes.
+    fresh, kept = [], []
     for name, cfg in COMMODITIES.items():
         code = cfg["code"]
         current_my = my_map.get(code) or fallback_my(cfg["myStart"])
-        totals, by_country = fetch_commodity(name, code, current_my)
-        result[name] = {"totals": totals, "byCountry": by_country}
+        totals, by_country, failed_mys = fetch_commodity(name, code, current_my)
+        prev_block = previous.get(name)
+        if failed_mys and prev_block and prev_block.get("totals"):
+            warn(f"{name}: MY {failed_mys} failed; keeping previous data "
+                 f"({len(prev_block['totals'])} weeks)")
+            result[name] = prev_block
+            kept.append(name)
+        else:
+            if failed_mys:
+                warn(f"{name}: MY {failed_mys} failed and no previous data to fall back on")
+            result[name] = {"totals": totals, "byCountry": by_country}
+            fresh.append(name)
+
+    if not fresh:
+        print("\nERROR: no commodity fetched cleanly; existing export_sales.json left untouched.")
+        sys.exit(1)
 
     # Write output
     with open(output_file, "w") as f:
